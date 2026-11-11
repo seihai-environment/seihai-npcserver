@@ -130,6 +130,12 @@ impl Scripts {
         self.outbound.set_nicks(nicks);
     }
 
+    /// Online player id to current sword and shield image.
+    /// `playerswordpower` and `playershieldpower` keep the image.
+    pub fn set_gear(&mut self, gear: BTreeMap<u16, crate::effects::Gear>) {
+        self.outbound.set_gear(gear);
+    }
+
     /// Replace the `server.` flag set on every level. `entries` is the whole
     /// set from `SERVER_FLAGS` (`name` to value).
     pub fn set_server_flags(&mut self, flags: BTreeMap<String, String>) {
@@ -592,6 +598,32 @@ mod tests {
             .find_map(message_of)
             .unwrap_or_default();
         assert_eq!(text, "test205|acct|30,31", "{:?}", produced.messages);
+    }
+
+    #[test]
+    fn playerleaves_runs() {
+        // seihai-core v0.0.6 lists `playerleaves` as a 2.1-era event
+        // (seihai #390); with v0.0.5 this block never ran.
+        let mut s = Scripts::new(Era::V21);
+        s.load(&[npc("if (playerleaves) { message bye #n; }")]);
+        let _ = s.start();
+        let mut player = Player {
+            account: b"acct".to_vec(),
+            level: b"onlinestartlocal.nw".to_vec(),
+            ..Player::default()
+        };
+        for pr in seihai_core::protocol::parse_player_props(&crate::mock::sample_props(
+            b"test205", 30, 31,
+        )) {
+            player.props.insert(pr.id, pr.raw);
+        }
+        let produced = s.on_player(2, &player, "playerleaves");
+        let text = produced
+            .messages
+            .iter()
+            .find_map(message_of)
+            .unwrap_or_default();
+        assert_eq!(text, "bye test205", "{:?}", produced.messages);
     }
 
     #[test]

@@ -24,8 +24,8 @@ the gserver to change players.
 | `link` | done (m2) | Frames and messages, including the NPC-to-gserver rows. No sockets, so `seihai-gserver` can depend on this crate (by git tag) and share the codec. |
 | `session` | done (m2) | Connect, `HELLO`, wait for `WELCOME`, then the tick loop: read, run scripts, send their messages, keep-alive. Reader thread + `mpsc`, no async runtime. |
 | `world` | done (m2) | Levels and players as the gserver described them. Raw prop bytes per prop id. Nick, position, direction, hearts and chat are decoded for the player view. |
-| `npcdb` | started (m2) | Reads `<world>/npcs/*.txt` (format below). |
-| `scripts` | done (m2) | One `seihai_core::scripting::engine::world::ScriptWorld` per level. `created`, `timeout`, `playerenters`, `playerleaves`, `playerchats` (from `PM_TO_NPC`) and `action*` (from `TRIGGER_ACTION`) run. |
+| `npcdb` | done (m2) | Reads `<world>/npcs/*.txt` (format below). A GServer-v2 world reader is open (`docs/NEXT.md`). |
+| `scripts` | done (m2) | One `seihai_core::scripting::engine::world::ScriptWorld` per level. `created`, `timeout`, `playerenters`, `playerchats` (from `PM_TO_NPC`) and `action*` (from `TRIGGER_ACTION`) run. `playerleaves` runs since `seihai-core` v0.0.6. |
 | `effects` | done (m2) | Maps `Effect` values onto link messages. Anything without a message is logged once. |
 | `mock` | done (m2) | Stand-in gserver for tests and `examples/mock_gserver.rs`. Binds to 127.0.0.1 only. Records `NPC_PROPS` and the other NPC-to-gserver messages. |
 | `main` | done (m1) | Arguments, token, logging, reconnect with backoff, `--once`. |
@@ -42,7 +42,7 @@ Every 0.1 s (the smallest useful `timeout`):
 3. Keep-alive: `PING` after 30 s of not sending, close after 90 s of silence.
 4. Write everything produced this tick as one frame.
 
-## Milestone 2 plan (one PR, in this order)
+## Milestone 2 (done)
 
 1. **Done.** `session::run` takes an optional `Scripts`. On the first
    `LEVEL_LIST` it reads `<world>/npcs` (the 2001 order), calls
@@ -51,7 +51,7 @@ Every 0.1 s (the smallest useful `timeout`):
    a reconnect.
 2. **Done.** The milestone 2 messages are specified in `PROTOCOL.md` (link
    version 1 stays; the ids were reserved) and encoded in `link`, with
-   round-trip tests. The copy in `seihai-gserver` is still the draft.
+   round-trip tests. `seihai-gserver` carries the same file.
 3. **Done.** `src/effects.rs`:
 
    | `Effect` | Link message |
@@ -65,13 +65,14 @@ Every 0.1 s (the smallest useful `timeout`):
    | `Say2` | `PM` to the triggering player |
    | `Command` `toweapons` or `addweapon` | `ADD_WEAPON` for that player. `addweapon` is not a command in `seihai-core` (checked again at v0.0.5), so the statement is read from the engine's unknown-command log line |
    | `Command` `showcharacter` | `NPC_PROPS`: image `#c#`, gani `idle` |
-   | `SetPlayerVar` `playerx`, `playery`, `playerdir`, `playerhearts` | `SET_PLAYER_PROPS` (props 15, 16, 17, 2, the GCHAR forms this server already reads) |
+   | `SetPlayerVar` `playerx`, `playery`, `playerdir`, `playerhearts`, `playerhp` | `SET_PLAYER_PROPS` (props 15, 16, 17, 2; `playerhp` is the same half-hearts prop as `playerhearts`, the GCHAR forms this server already reads) |
    | `SetPlayerVar` `playerrupees`, `playerdarts`, `playerbombs` | `SET_PLAYER_PROPS`: prop 3 as a GINT3, props 4 and 5 as GCHARs (counts clamped to 0 to 223) |
+   | `SetPlayerVar` `playerswordpower`, `playershieldpower` | `SET_PLAYER_PROPS` prop 8 or 9 with the player's current image from the gserver's props (`c(power + 30)` or `c(power + 10)` + image). With no image known, the bare power (sword 0 to 4, shield 0 to 3) |
    | `Play` (`play`, `playlooped`, `play2`) | `PLAY_SOUND` for the script's level, at the NPC or at `play2`'s point. `play2`'s volume is dropped |
    | `StopSound`, `StopMidi` | `STOP_SOUND`, `STOP_MIDI` for the script's level |
    | `SetShape` | `NPC_SHAPE` (kind, width and height in pixels) |
    | `TriggerAction` (a script's own `triggeraction`) | `NPC_TRIGGER_ACTION` for the script's level. The engine itself fires it on the NPCs in that level first (`action<name>`, params split on commas) |
-   | `say`, `sendrpgmessage`, `sendtoserver`, other commands, other player variables, flags that are not `server.` | log once, unsupported. No link message for them |
+   | `say`, `sendrpgmessage`, `sendtoserver`, other commands, other player variables (the selected weapon among them), flags that are not `server.` | log once, unsupported. No link message for them. `sendtoserver` and setting the selected weapon stay this way on purpose: the reference server's scripts have neither |
 
 4. **Done.** Before `playerenters` / `playerleaves`, the level's `PlayerView`
    is filled from `world::Player` (nick, account, position, direction, hearts,
@@ -95,7 +96,8 @@ engine into this repo.
 
 Milestone 3 (`05-npcserver.md` in the handoff folder): a sample world whose
 NPCs only work with the NPC-server running, lab-tested with real 2.05 to 2.31
-and Seihai once `seihai-gserver` has its side of the link (its stage 5).
+and Seihai once `seihai-gserver` applies the NPC-server's messages (it
+already has the handshake, level list and player side).
 
 ## NPC files
 
