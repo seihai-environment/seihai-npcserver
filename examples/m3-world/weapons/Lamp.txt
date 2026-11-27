@@ -1,0 +1,8 @@
+GRAWP001
+REALNAME Lamp
+IMAGE m3lamp.png
+SCRIPT
+if (weaponfired) {
+  setplayerprop #c,The lamp shines!;
+}
+SCRIPTEND

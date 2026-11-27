@@ -49,6 +49,62 @@ pub enum End {
 /// A log sink. `main` prints lines with a time stamp; tests collect them.
 pub type Log<'a> = &'a mut dyn FnMut(String);
 
+type FrameBatch = io::Result<Vec<Message>>;
+
+/// One decoded frame may wait for the tick loop. The reader can also hold
+/// one frame while sending, and the consumer handles one at a time. Each
+/// frame has link::MAX_FRAME bytes of body, plus decoded-message overhead;
+/// this is a frame-count bound, not a fixed process-memory limit.
+const READ_AHEAD_FRAMES: usize = 1;
+
+/// Own the inbox and reader together so every session exit, including a
+/// failed write, releases both a blocked send and a blocked socket read.
+struct FrameReader<Stop: FnOnce()> {
+    inbox: Option<mpsc::Receiver<FrameBatch>>,
+    stop: Option<Stop>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<Stop: FnOnce()> FrameReader<Stop> {
+    fn start<R: io::Read + Send + 'static>(mut input: R, stop: Stop) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(READ_AHEAD_FRAMES);
+        let worker = std::thread::Builder::new()
+            .name("npc-link-reader".into())
+            .spawn(move || loop {
+                let batch = link::read_frame(&mut input);
+                let failed = batch.is_err();
+                if tx.send(batch).is_err() || failed {
+                    return;
+                }
+            })?;
+        Ok(Self {
+            inbox: Some(rx),
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<FrameBatch, RecvTimeoutError> {
+        self.inbox
+            .as_ref()
+            .expect("reader is alive")
+            .recv_timeout(timeout)
+    }
+}
+
+impl<Stop: FnOnce()> Drop for FrameReader<Stop> {
+    fn drop(&mut self) {
+        // Drop before joining: the worker may be waiting for inbox space.
+        drop(self.inbox.take());
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Connect to `addr`, authenticate with `token`, then run until the link
 /// closes. Returns how it ended and the last known world.
 ///
@@ -140,16 +196,12 @@ fn session(
     }
     stream.set_read_timeout(None)?;
 
-    // A reader thread hands frames to the tick loop.
-    let (tx, rx) = mpsc::channel::<io::Result<Vec<Message>>>();
-    let mut reader = stream.try_clone()?;
-    std::thread::spawn(move || loop {
-        let r = link::read_frame(&mut reader);
-        let failed = r.is_err();
-        if tx.send(r).is_err() || failed {
-            return;
-        }
-    });
+    // Keep one frame of read-ahead, then let TCP apply backpressure.
+    let input = stream.try_clone()?;
+    let shutdown = stream.try_clone()?;
+    let reader = FrameReader::start(input, move || {
+        let _ = shutdown.shutdown(Shutdown::Both);
+    })?;
 
     let rest: Vec<Message> = msgs.collect();
     let mut seen_unknown = [false; 256];
@@ -165,16 +217,18 @@ fn session(
         loop {
             let batch = match pending.take() {
                 Some(b) => Ok(b),
-                None => match rx.recv_timeout(tick_end.saturating_duration_since(Instant::now())) {
-                    Ok(r) => {
-                        last_recv = Instant::now();
-                        r
+                None => {
+                    match reader.recv_timeout(tick_end.saturating_duration_since(Instant::now())) {
+                        Ok(r) => {
+                            last_recv = Instant::now();
+                            r
+                        }
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            return Ok(End::Closed("reader stopped".into()))
+                        }
                     }
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Ok(End::Closed("reader stopped".into()))
-                    }
-                },
+                }
             };
             let batch = match batch {
                 Ok(b) => b,
@@ -224,6 +278,7 @@ fn session(
         }
         // 4. Send what this tick produced.
         if !out.is_empty() {
+            note_sent_chat(world, &out);
             link::write_frame(&mut stream, &out)?;
             out.clear();
             last_sent = Instant::now();
@@ -274,15 +329,9 @@ fn handle(
             ));
             world.players.insert(player_id, p);
             if let Some(player) = world.players.get(&player_id).cloned() {
-                player_event(
-                    &mut scripts,
-                    world,
-                    player_id,
-                    &player,
-                    "playerenters",
-                    out,
-                    log,
-                );
+                for event in ["playerlogin", "playerenters"] {
+                    player_event(&mut scripts, world, player_id, &player, event, out, log);
+                }
             }
         }
         Message::PlayerProps { player_id, props } => match world.players.get_mut(&player_id) {
@@ -292,13 +341,23 @@ fn handle(
                     "player {player_id} props: {}",
                     prop_summary(&props)
                 ));
+                if let Some(text) = said(&props) {
+                    let echo = world.sent_chat.get(&player_id) == Some(&text);
+                    if echo {
+                        world.sent_chat.remove(&player_id);
+                    } else if let Some(player) = world.players.get(&player_id).cloned() {
+                        chat_event(&mut scripts, world, player_id, &player, &text, out, log);
+                    }
+                }
             }
             None => log(format!("props for unknown player {player_id}, ignored")),
         },
         Message::PlayerLeft { player_id } => {
             if let Some(p) = world.players.remove(&player_id) {
                 log(format!("player {player_id} left: \"{}\"", show(&p.account)));
-                player_event(&mut scripts, world, player_id, &p, "playerleaves", out, log);
+                for event in ["playerleaves", "playerlogout"] {
+                    player_event(&mut scripts, world, player_id, &p, event, out, log);
+                }
             }
         }
         Message::PlayerLevel { player_id, level } => {
@@ -416,6 +475,95 @@ fn handle(
             log,
             "NPC_ADDED from the gserver is ignored",
         ),
+        Message::NcGet {
+            request,
+            npc_id,
+            what,
+        } => match scripts.as_deref() {
+            Some(s) => out.push(s.nc_get(request, npc_id, what)),
+            None => out.push(Message::NcText {
+                request,
+                found: false,
+                text: Vec::new(),
+            }),
+        },
+        Message::NcScriptSet { npc_id, script } => {
+            let script = seihai_core::protocol::latin1(&script);
+            match scripts
+                .as_deref_mut()
+                .map(|s| s.nc_set_script(npc_id, &script))
+            {
+                Some(Ok(produced)) => {
+                    log(format!("NPC Control: new script for NPC {npc_id}"));
+                    log_produced(&produced, log);
+                    out.extend(produced.messages);
+                }
+                Some(Err(e)) => log(format!("NPC Control: script set refused: {e}")),
+                None => log("NPC Control: script set with no scripts loaded".into()),
+            }
+        }
+        Message::NcNpcDelete { npc_id } => match scripts.map(|s| s.nc_delete(npc_id)) {
+            Some(Ok(produced)) => {
+                log(format!("NPC Control: NPC {npc_id} deleted"));
+                log_produced(&produced, log);
+                out.extend(produced.messages);
+            }
+            Some(Err(e)) => log(format!("NPC Control: delete refused: {e}")),
+            None => log("NPC Control: delete with no scripts loaded".into()),
+        },
+        Message::NcNpcReset { npc_id } => match scripts.map(|s| s.nc_reset(npc_id)) {
+            Some(Ok(produced)) => {
+                log(format!("NPC Control: NPC {npc_id} reset"));
+                log_produced(&produced, log);
+                out.extend(produced.messages);
+            }
+            Some(Err(e)) => log(format!("NPC Control: reset refused: {e}")),
+            None => log("NPC Control: reset with no scripts loaded".into()),
+        },
+        Message::NcNpcWarp {
+            npc_id,
+            level,
+            x,
+            y,
+        } => match scripts.map(|s| s.nc_warp(npc_id, &level, x, y)) {
+            Some(Ok(produced)) => {
+                log(format!(
+                    "NPC Control: NPC {npc_id} warped to {}",
+                    seihai_core::protocol::latin1(&level)
+                ));
+                log_produced(&produced, log);
+                out.extend(produced.messages);
+            }
+            Some(Err(e)) => log(format!("NPC Control: warp refused: {e}")),
+            None => log("NPC Control: warp with no scripts loaded".into()),
+        },
+        Message::NcNpcAdd {
+            name,
+            kind,
+            scripter,
+            level,
+            x,
+            y,
+        } => {
+            let name = seihai_core::protocol::latin1(&name);
+            let kind = seihai_core::protocol::latin1(&kind);
+            let scripter = seihai_core::protocol::latin1(&scripter);
+            match scripts.map(|s| s.nc_add(&name, &kind, &scripter, &level, x, y)) {
+                Some(Ok(produced)) => {
+                    log(format!("NPC Control: NPC {name} added"));
+                    log_produced(&produced, log);
+                    out.extend(produced.messages);
+                }
+                Some(Err(e)) => log(format!("NPC Control: add refused: {e}")),
+                None => log("NPC Control: add with no scripts loaded".into()),
+            }
+        }
+        Message::NcNpc { .. } | Message::NcText { .. } => note_once(
+            seen_unknown,
+            link::id::NC_NPC,
+            log,
+            "NC_NPC/NC_TEXT from the gserver are ignored",
+        ),
         Message::NpcProps { .. } => note_once(
             seen_unknown,
             link::id::NPC_PROPS,
@@ -488,6 +636,18 @@ fn handle(
             log,
             "NPC_TRIGGER_ACTION from the gserver is ignored",
         ),
+        Message::SendToNc { .. } => note_once(
+            seen_unknown,
+            link::id::SEND_TO_NC,
+            log,
+            "SEND_TO_NC from the gserver is ignored",
+        ),
+        Message::SendToRc { .. } => note_once(
+            seen_unknown,
+            link::id::SEND_TO_RC,
+            log,
+            "SEND_TO_RC from the gserver is ignored",
+        ),
         Message::Ping { nonce } => out.push(Message::Pong { nonce }),
         Message::Pong { .. } => {}
         Message::Bye { reason } => {
@@ -547,7 +707,10 @@ fn start_scripts(scripts: &mut Scripts, world: &World, log: Log) -> Vec<Message>
     let produced = scripts.start();
     log_produced(&produced, log);
     log_script_lines(scripts, log);
-    produced.messages
+    // The NPC Control list goes last: the gserver keeps it for NC logins.
+    let mut out = produced.messages;
+    out.extend(scripts.nc_list());
+    out
 }
 
 fn player_event(
@@ -567,10 +730,65 @@ fn player_event(
     }
     scripts.set_nicks(nick_table(world));
     scripts.set_gear(gear_table(world));
-    let produced = scripts.on_player(player_id, player, event);
+    let produced = match event {
+        "playerlogin" | "playerlogout" => scripts.on_login(player_id, player, event),
+        _ => scripts.on_player(player_id, player, event),
+    };
     log_produced(&produced, log);
     log_script_lines(scripts, log);
     out.extend(produced.messages);
+}
+
+/// The chat text (prop 12) in a `PLAYER_PROPS` stream, when there is one
+/// and it is not empty.
+fn said(stream: &[u8]) -> Option<Vec<u8>> {
+    let text = parse_player_props(stream)
+        .into_iter()
+        .rev()
+        .find(|p| p.id == 12)?
+        .raw
+        .get(1..)?
+        .to_vec();
+    (!text.iter().all(|b| b.is_ascii_whitespace())).then_some(text)
+}
+
+/// `playerchats` for a player who said `text` on their level.
+fn chat_event(
+    scripts: &mut Option<&mut Scripts>,
+    world: &World,
+    player_id: u16,
+    player: &Player,
+    text: &[u8],
+    out: &mut Vec<Message>,
+    log: Log,
+) {
+    let Some(scripts) = scripts.as_mut().filter(|s| s.is_started()) else {
+        return;
+    };
+    scripts.set_nicks(nick_table(world));
+    scripts.set_gear(gear_table(world));
+    let produced = scripts.on_chat(player_id, player, &seihai_core::protocol::latin1(text));
+    log_produced(&produced, log);
+    log_script_lines(scripts, log);
+    out.extend(produced.messages);
+}
+
+/// Remember the chat text each outgoing `SET_PLAYER_PROPS` sets, so its
+/// echo in `PLAYER_PROPS` does not count as the player talking.
+fn note_sent_chat(world: &mut World, out: &[Message]) {
+    for m in out {
+        if let Message::SetPlayerProps { player_id, props } = m {
+            if let Some(p) = parse_player_props(props)
+                .into_iter()
+                .rev()
+                .find(|p| p.id == 12)
+            {
+                world
+                    .sent_chat
+                    .insert(*player_id, p.raw.get(1..).unwrap_or(&[]).to_vec());
+            }
+        }
+    }
 }
 
 fn log_produced(produced: &Produced, log: Log) {
@@ -661,6 +879,156 @@ fn prop_summary(stream: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Cursor, Read};
+
+    const WAIT: Duration = Duration::from_secs(3);
+
+    /// Observe completed frame reads, not just successful inbox receives.
+    /// This detects a producer reading ahead while its consumer is stalled.
+    struct ObservedInput {
+        bytes: Cursor<Vec<u8>>,
+        ends: Vec<u64>,
+        next: usize,
+        completed: mpsc::Sender<usize>,
+    }
+
+    impl Read for ObservedInput {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.bytes.read(buf)?;
+            while self.next < self.ends.len() && self.bytes.position() >= self.ends[self.next] {
+                let _ = self.completed.send(self.next);
+                self.next += 1;
+            }
+            Ok(n)
+        }
+    }
+
+    fn observed_input(count: usize) -> (ObservedInput, mpsc::Receiver<usize>) {
+        let mut bytes = Vec::new();
+        let mut ends = Vec::new();
+        for nonce in 0..count as u32 {
+            bytes.extend(link::encode_frame(&[Message::Ping { nonce }]).unwrap());
+            ends.push(bytes.len() as u64);
+        }
+        let (completed, rx) = mpsc::channel();
+        (
+            ObservedInput {
+                bytes: Cursor::new(bytes),
+                ends,
+                next: 0,
+                completed,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn reader_backpressures_a_stalled_consumer_and_keeps_frame_order() {
+        let (input, completed) = observed_input(3);
+        let reader = FrameReader::start(input, || {}).unwrap();
+        // One queued frame plus one decoded frame waiting to send. A third
+        // frame must not even be read until the consumer makes room.
+        assert_eq!(completed.recv_timeout(WAIT).unwrap(), 0);
+        assert_eq!(completed.recv_timeout(WAIT).unwrap(), 1);
+        assert_eq!(
+            completed.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        for nonce in 0..3 {
+            assert_eq!(
+                reader.recv_timeout(WAIT).unwrap().unwrap(),
+                vec![Message::Ping { nonce }]
+            );
+        }
+        assert_eq!(completed.recv_timeout(WAIT).unwrap(), 2);
+        assert_eq!(
+            reader.recv_timeout(WAIT).unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(matches!(
+            reader.recv_timeout(WAIT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn dropping_a_full_reader_releases_the_sender_and_joins() {
+        let (input, completed) = observed_input(2);
+        let reader = FrameReader::start(input, || {}).unwrap();
+        assert_eq!(completed.recv_timeout(WAIT).unwrap(), 0);
+        assert_eq!(completed.recv_timeout(WAIT).unwrap(), 1);
+        let (done, stopped) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(reader);
+            done.send(()).unwrap();
+        });
+        stopped
+            .recv_timeout(WAIT)
+            .expect("full inbox stranded the reader");
+        dropper.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_an_idle_reader_cancels_the_read_and_joins() {
+        struct IdleInput {
+            started: mpsc::Sender<()>,
+            cancel: mpsc::Receiver<()>,
+            dropped: mpsc::Sender<()>,
+        }
+        impl Read for IdleInput {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.started.send(()).unwrap();
+                self.cancel.recv().unwrap();
+                Ok(0)
+            }
+        }
+        impl Drop for IdleInput {
+            fn drop(&mut self) {
+                let _ = self.dropped.send(());
+            }
+        }
+        let (started, waiting) = mpsc::channel();
+        let (cancel, cancelled) = mpsc::channel();
+        let (dropped, gone) = mpsc::channel();
+        let reader = FrameReader::start(
+            IdleInput {
+                started,
+                cancel: cancelled,
+                dropped,
+            },
+            move || {
+                cancel.send(()).unwrap();
+            },
+        )
+        .unwrap();
+        waiting.recv_timeout(WAIT).unwrap();
+        let (done, stopped) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(reader);
+            // The worker must have dropped its input before guard drop returns.
+            gone.try_recv().expect("reader was not joined");
+            done.send(()).unwrap();
+        });
+        stopped
+            .recv_timeout(WAIT)
+            .expect("idle read was not cancelled");
+        dropper.join().unwrap();
+    }
+
+    #[test]
+    fn reader_forwards_one_decode_error_then_stops() {
+        let mut bytes = vec![0, 1, 0x78]; // Invalid compression byte.
+        bytes.extend(link::encode_frame(&[Message::Ping { nonce: 7 }]).unwrap());
+        let reader = FrameReader::start(Cursor::new(bytes), || {}).unwrap();
+        assert_eq!(
+            reader.recv_timeout(WAIT).unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(matches!(
+            reader.recv_timeout(WAIT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+    }
 
     #[test]
     fn gear_image_needs_the_image_form() {
